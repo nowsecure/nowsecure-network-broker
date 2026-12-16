@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
@@ -707,4 +708,69 @@ func TestDeregisterFromHub(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decode deregistration response")
 	})
+}
+
+func TestHubHasBroker(t *testing.T) {
+	for _, connected := range []bool{true, false} {
+		t.Run(strconv.FormatBool(connected), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/broker/status", r.URL.Path)
+				assert.NotEmpty(t, r.Header.Get("X-Timestamp"))
+				assert.Contains(t, r.Header.Get("Authorization"), "HMAC ")
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(statusResponse{Connected: connected})
+			}))
+			defer srv.Close()
+
+			got, err := hubHasBroker(t.Context(), testConfig(t, srv.URL))
+			require.NoError(t, err)
+			assert.Equal(t, connected, got)
+		})
+	}
+
+	t.Run("error status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+
+		_, err := hubHasBroker(t.Context(), testConfig(t, srv.URL))
+		require.Error(t, err)
+	})
+}
+
+func TestCheckHubHealth_HubForgotBroker(t *testing.T) {
+	var registrations int
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/broker/status" {
+			_ = json.NewEncoder(w).Encode(statusResponse{Connected: false})
+			return
+		}
+		registrations++
+		_ = json.NewEncoder(w).Encode(registrationResponse{
+			IP:          "10.0.0.2",
+			HubPort:     51820,
+			AllowedCIDR: "10.0.0.0/24",
+		})
+	}))
+	defer hub.Close()
+
+	var logs bytes.Buffer
+	logger := zerolog.New(&logs)
+	wg, err := New(t.Context(), &logger, testConfig(t, hub.URL))
+	require.NoError(t, err)
+	_, err = wg.Start()
+	require.NoError(t, err)
+
+	wg.checkHubHealth()
+
+	assert.Equal(t, 2, registrations, "should re-register once after initial registration")
+	assert.Contains(t, logs.String(), `"hub_connected":false`)
+	assert.Contains(t, logs.String(), "re-registered with hub")
+	wg.mu.Lock()
+	assert.False(t, wg.hubConnected)
+	assert.NotNil(t, wg.dev)
+	wg.mu.Unlock()
 }
