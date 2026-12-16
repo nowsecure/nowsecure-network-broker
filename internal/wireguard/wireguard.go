@@ -236,6 +236,13 @@ func (w *Wireguard) runHeartbeat() {
 }
 
 func (w *Wireguard) checkHubHealth() {
+	connected, err := hubHasBroker(context.Background(), w.cfg)
+	if err != nil {
+		// if transient network error fallback to wireguard handshake check
+		w.log.Warn().Err(err).Msg("hub status check failed, falling back to handshake check")
+		connected = true
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -257,10 +264,11 @@ func (w *Wireguard) checkHubHealth() {
 	}
 
 	lastHandshake := wgipc.ParsePeerHandshake(ipcStr, hubKeyHex)
-	if lastHandshake.IsZero() || time.Since(lastHandshake) > defaultHandshakeTimeout {
+	if !connected || lastHandshake.IsZero() || time.Since(lastHandshake) > defaultHandshakeTimeout {
 		w.hubConnected = false
 		w.disconnectMiss++
 		w.log.Warn().
+			Bool("hub_connected", connected).
 			Int("miss", w.disconnectMiss).
 			Int("max", maxDisconnectRetries).
 			Msg("hub not connected, attempting re-registration")
@@ -293,6 +301,19 @@ func (w *Wireguard) reregister() error {
 	if err != nil {
 		return fmt.Errorf("re-registration failed: %w", err)
 	}
+	if w.dev == nil {
+		return fmt.Errorf("wireguard device closed during re-registration")
+	}
+
+	// Drop the old session so the next packet starts a fresh handshake; a
+	// restarted hub doesn't know the old session and keepalives alone won't rekey.
+	removeIPC, err := wgipc.RemovePeerIPC(w.input.publicKey)
+	if err != nil {
+		return fmt.Errorf("generate remove hub peer ipc: %w", err)
+	}
+	if err := w.dev.IpcSet(removeIPC); err != nil {
+		return fmt.Errorf("remove hub peer: %w", err)
+	}
 
 	if err := w.setHubPeer(); err != nil {
 		return fmt.Errorf("failed to set hub peer: %w", err)
@@ -318,6 +339,11 @@ type registrationResponse struct {
 }
 
 func postHub(ctx context.Context, cfg *config.Config, path string, body []byte) ([]byte, error) {
+	return callHub(ctx, cfg, http.MethodPost, path, body)
+}
+
+// callHub sends an HMAC-signed request to the hub and returns the response body.
+func callHub(ctx context.Context, cfg *config.Config, method, path string, body []byte) ([]byte, error) {
 	privKey, err := base64.StdEncoding.DecodeString(cfg.Wireguard.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("decode private key: %w", err)
@@ -343,7 +369,7 @@ func postHub(ctx context.Context, cfg *config.Config, path string, body []byte) 
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct path: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, fullPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -399,6 +425,26 @@ func registerWithHub(ctx context.Context, cfg *config.Config) (*registrationResp
 		return nil, fmt.Errorf("decode registration response: %w", err)
 	}
 	return &regResp, nil
+}
+
+type statusResponse struct {
+	Connected bool `json:"connected"`
+}
+
+// hubHasBroker reports whether the hub currently has a broker registered.
+func hubHasBroker(ctx context.Context, cfg *config.Config) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	respBody, err := callHub(ctx, cfg, http.MethodGet, "/broker/status", nil)
+	if err != nil {
+		return false, err
+	}
+
+	var resp statusResponse
+	if err := json.Unmarshal(respBody, &resp); err != nil {
+		return false, fmt.Errorf("decode status response: %w", err)
+	}
+	return resp.Connected, nil
 }
 
 type deregistrationResponse struct {
