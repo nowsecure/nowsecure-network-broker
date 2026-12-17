@@ -43,6 +43,8 @@ type registrationInfo struct {
 	port      int
 	allowedIP string
 	localAddr string
+	// presharedKey is set only when the hub confirmed it applied the key.
+	presharedKey string
 }
 
 // Wireguard manages the broker's WireGuard tunnel to the hub.
@@ -87,22 +89,35 @@ func New(ctx context.Context, log *zerolog.Logger, cfg *config.Config) (*Wiregua
 // register calls the hub registration endpoint and populates w.input.
 func (w *Wireguard) register(ctx context.Context) error {
 	w.log.Info().Msgf("registering proxy config with hub: %s", w.cfg.HubURL)
-	resp, err := registerWithHub(ctx, w.cfg)
+	// A fresh preshared key per registration adds post-quantum resistance to
+	// the WireGuard handshake. It's sent over the hub's TLS connection.
+	psk, err := wgipc.GeneratePresharedKey()
+	if err != nil {
+		return err
+	}
+	resp, err := registerWithHub(ctx, w.cfg, psk)
 	if err != nil {
 		return fmt.Errorf("register with hub: %w", err)
 	}
+	// Older hubs ignore the key; only use it if the hub applied it, or the
+	// handshake would fail.
+	if !resp.PresharedKeyApplied {
+		psk = ""
+	}
 	w.log.Info().
 		Int("wireguard_port", resp.HubPort).
+		Bool("preshared_key", psk != "").
 		Msg("registered with hub")
 
 	hubURL, _ := url.Parse(w.cfg.HubURL)
 
 	w.input = &registrationInfo{
-		publicKey: w.cfg.Wireguard.HubPublicKey,
-		host:      hubURL.Hostname(),
-		port:      resp.HubPort,
-		allowedIP: resp.AllowedCIDR,
-		localAddr: resp.IP,
+		publicKey:    w.cfg.Wireguard.HubPublicKey,
+		host:         hubURL.Hostname(),
+		port:         resp.HubPort,
+		allowedIP:    resp.AllowedCIDR,
+		localAddr:    resp.IP,
+		presharedKey: psk,
 	}
 	return nil
 }
@@ -218,7 +233,11 @@ func (w *Wireguard) setHubPeer() error {
 	if err != nil {
 		return fmt.Errorf("generate hub peer ipc: %w", err)
 	}
-	if err := w.dev.IpcSet(peerIPC); err != nil {
+	pskIPC, err := wgipc.PresharedKeyIPCLine(w.input.presharedKey)
+	if err != nil {
+		return err
+	}
+	if err := w.dev.IpcSet(peerIPC + pskIPC); err != nil {
 		return fmt.Errorf("ipc set hub peer: %w", err)
 	}
 
@@ -326,16 +345,18 @@ func (w *Wireguard) reregister() error {
 }
 
 type registrationRequest struct {
-	Proxy   config.ProxyConfig `json:"proxy"`
-	Version string             `json:"version"`
+	Proxy        config.ProxyConfig `json:"proxy"`
+	Version      string             `json:"version"`
+	PresharedKey string             `json:"presharedKey,omitempty"`
 }
 
 type registrationResponse struct {
-	Message     string `json:"message"`
-	IP          string `json:"ip"`
-	BrokerIP    string `json:"brokerIP"`
-	HubPort     int    `json:"hubPort"`
-	AllowedCIDR string `json:"allowedCIDR"`
+	Message             string `json:"message"`
+	IP                  string `json:"ip"`
+	BrokerIP            string `json:"brokerIP"`
+	HubPort             int    `json:"hubPort"`
+	AllowedCIDR         string `json:"allowedCIDR"`
+	PresharedKeyApplied bool   `json:"presharedKeyApplied"`
 }
 
 func postHub(ctx context.Context, cfg *config.Config, path string, body []byte) ([]byte, error) {
@@ -414,8 +435,8 @@ func callHub(ctx context.Context, cfg *config.Config, method, path string, body 
 	return io.ReadAll(resp.Body)
 }
 
-func registerWithHub(ctx context.Context, cfg *config.Config) (*registrationResponse, error) {
-	body, err := json.Marshal(registrationRequest{Proxy: cfg.Proxy, Version: cfg.Version})
+func registerWithHub(ctx context.Context, cfg *config.Config, psk string) (*registrationResponse, error) {
+	body, err := json.Marshal(registrationRequest{Proxy: cfg.Proxy, Version: cfg.Version, PresharedKey: psk})
 	if err != nil {
 		return nil, fmt.Errorf("marshal registration request: %w", err)
 	}

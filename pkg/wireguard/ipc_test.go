@@ -1,7 +1,9 @@
 package wireguard
 
 import (
+	"bytes"
 	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -174,4 +176,32 @@ func TestParseListenPort_NotPresent(t *testing.T) {
 func TestRemovePeerIPC_InvalidKey(t *testing.T) {
 	_, err := RemovePeerIPC("bad!!!")
 	require.Error(t, err)
+}
+
+func TestGeneratePresharedKey(t *testing.T) {
+	a, err := GeneratePresharedKey()
+	require.NoError(t, err)
+	b, err := GeneratePresharedKey()
+	require.NoError(t, err)
+
+	raw, err := base64.StdEncoding.DecodeString(a)
+	require.NoError(t, err)
+	assert.Len(t, raw, 32)
+	assert.NotEqual(t, a, b)
+}
+
+func TestPresharedKeyIPCLine(t *testing.T) {
+	line, err := PresharedKeyIPCLine("")
+	require.NoError(t, err)
+	assert.Equal(t, "preshared_key=0000000000000000000000000000000000000000000000000000000000000000\n", line)
+
+	psk := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+	line, err = PresharedKeyIPCLine(psk)
+	require.NoError(t, err)
+	assert.Equal(t, "preshared_key="+strings.Repeat("ab", 32)+"\n", line)
+
+	for _, bad := range []string{"bad!!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		_, err := PresharedKeyIPCLine(bad)
+		require.Error(t, err, bad)
+	}
 }
