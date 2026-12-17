@@ -1,8 +1,10 @@
 package wireguard
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -88,6 +90,30 @@ func PubKeyToHex(b64Key string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(raw), nil
+}
+
+// GeneratePresharedKey returns a random base64 encoded 32 byte WireGuard
+// preshared key.
+func GeneratePresharedKey() (string, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", fmt.Errorf("generate preshared key: %w", err)
+	}
+	return base64.StdEncoding.EncodeToString(key), nil
+}
+
+var errInvalidPresharedKey = errors.New("invalid preshared key: must be 32 base64 encoded bytes")
+
+func PresharedKeyIPCLine(pskB64 string) (string, error) {
+	key := make([]byte, 32)
+	if pskB64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(pskB64)
+		if err != nil || len(raw) != 32 {
+			return "", errInvalidPresharedKey
+		}
+		key = raw
+	}
+	return fmt.Sprintf("preshared_key=%s\n", hex.EncodeToString(key)), nil
 }
 
 // ParsePeerHandshake finds the last_handshake_time_sec for a given peer

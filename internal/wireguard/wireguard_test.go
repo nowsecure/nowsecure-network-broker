@@ -7,11 +7,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -364,6 +367,48 @@ func TestStart_DebugLogLevel(t *testing.T) {
 	require.NotNil(t, tnet)
 }
 
+func TestRegister_PresharedKey(t *testing.T) {
+	for _, applied := range []bool{true, false} {
+		t.Run(fmt.Sprintf("hub applied %v", applied), func(t *testing.T) {
+			var sent string
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req registrationRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				sent = req.PresharedKey
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(registrationResponse{
+					IP:                  "10.0.0.2",
+					HubPort:             51820,
+					AllowedCIDR:         "10.0.0.0/24",
+					PresharedKeyApplied: applied,
+				})
+			}))
+			t.Cleanup(hub.Close)
+
+			logger := zerolog.Nop()
+			wg, err := New(t.Context(), &logger, testConfig(t, hub.URL))
+			require.NoError(t, err)
+			_, err = wg.Start()
+			require.NoError(t, err)
+			t.Cleanup(wg.stop)
+
+			raw, err := base64.StdEncoding.DecodeString(sent)
+			require.NoError(t, err)
+			require.Len(t, raw, 32, "broker should send a 32 byte preshared key")
+
+			ipc, err := wg.dev.IpcGet()
+			require.NoError(t, err)
+			if applied {
+				assert.Equal(t, sent, wg.input.presharedKey)
+				assert.Contains(t, ipc, "preshared_key="+hex.EncodeToString(raw))
+			} else {
+				assert.Empty(t, wg.input.presharedKey, "key must not be used when the hub didn't apply it")
+				assert.Contains(t, ipc, "preshared_key="+strings.Repeat("0", 64))
+			}
+		})
+	}
+}
+
 func TestSetHubPeer_InvalidPeerKey(t *testing.T) {
 	wg := newTestWireguard(t)
 	_, err := wg.Start()
@@ -469,7 +514,7 @@ func TestRegisterWithHub(t *testing.T) {
 			Proxy:  config.ProxyConfig{DNS: config.DNSConfig{Domains: []string{"example.com"}}},
 		}
 
-		resp, err := registerWithHub(t.Context(), cfg)
+		resp, err := registerWithHub(t.Context(), cfg, "")
 		require.NoError(t, err)
 		assert.Equal(t, 51820, resp.HubPort)
 		assert.Equal(t, "10.0.0.0/24", resp.AllowedCIDR)
@@ -490,7 +535,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: srv.URL,
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "hub /broker/register failed")
 	})
@@ -504,7 +549,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: "http://127.0.0.1:1",
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 	})
 
@@ -517,7 +562,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: "http://localhost",
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decode private key")
 	})
@@ -540,7 +585,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: srv.URL,
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.NoError(t, err)
 		assert.WithinDuration(t, time.Now(), time.Unix(capturedTimestamp, 0), 5*time.Second)
 	})
@@ -559,7 +604,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: srv.URL,
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "hub /broker/register failed")
 	})
@@ -573,7 +618,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: "http://localhost",
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decode hub public key")
 	})
@@ -593,7 +638,7 @@ func TestRegisterWithHub(t *testing.T) {
 			HubURL: srv.URL,
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "decode registration response")
 	})
@@ -623,7 +668,7 @@ func TestRegisterWithHub(t *testing.T) {
 			},
 		}
 
-		_, err := registerWithHub(t.Context(), cfg)
+		_, err := registerWithHub(t.Context(), cfg, "")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"api.example.com"}, capturedReq.Proxy.DNS.Domains)
 		assert.Equal(t, []uint16{80, 8080}, capturedReq.Proxy.Ports.HTTP)
