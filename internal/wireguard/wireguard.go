@@ -342,6 +342,13 @@ func postHub(ctx context.Context, cfg *config.Config, path string, body []byte) 
 	return callHub(ctx, cfg, http.MethodPost, path, body)
 }
 
+func hmacSign(key []byte, prefix string, body []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(prefix))
+	mac.Write(body)
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
 // callHub sends an HMAC-signed request to the hub and returns the response body.
 func callHub(ctx context.Context, cfg *config.Config, method, path string, body []byte) ([]byte, error) {
 	privKey, err := base64.StdEncoding.DecodeString(cfg.Wireguard.PrivateKey)
@@ -358,13 +365,6 @@ func callHub(ctx context.Context, cfg *config.Config, method, path string, body 
 		return nil, fmt.Errorf("X25519: %w", err)
 	}
 
-	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
-	mac := hmac.New(sha256.New, shared)
-	mac.Write([]byte(timestamp))
-	mac.Write([]byte("\n"))
-	mac.Write(body)
-	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-
 	fullPath, err := url.JoinPath(cfg.HubURL, path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct path: %w", err)
@@ -373,9 +373,14 @@ func callHub(ctx context.Context, cfg *config.Config, method, path string, body 
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
+
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Timestamp", timestamp)
-	req.Header.Set("Authorization", "HMAC "+sig)
+	// Legacy signature (timestamp + body) that current hubs verify.
+	req.Header.Set("Authorization", "HMAC "+hmacSign(shared, fmt.Sprintf("%s\n", timestamp), body))
+	// Sign with method and path so the request can't be replayed on another endpoint.
+	req.Header.Set("X-Signature", hmacSign(shared, fmt.Sprintf("%s\n%s\n%s\n", method, req.URL.Path, timestamp), body))
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)

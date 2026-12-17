@@ -440,6 +440,11 @@ func TestRegisterWithHub(t *testing.T) {
 			expectedSig := "HMAC " + base64.StdEncoding.EncodeToString(mac.Sum(nil))
 			assert.Equal(t, expectedSig, auth, "HMAC mismatch")
 
+			bound := hmac.New(sha256.New, sharedSecret)
+			bound.Write([]byte(r.Method + "\n" + r.URL.Path + "\n" + ts + "\n"))
+			bound.Write(body)
+			assert.Equal(t, base64.StdEncoding.EncodeToString(bound.Sum(nil)), r.Header.Get("X-Signature"), "bound signature mismatch")
+
 			var req registrationRequest
 			require.NoError(t, json.Unmarshal(body, &req)) //nolint:testifylint // require in handler is intentional
 			assert.Equal(t, []string{"example.com"}, req.Proxy.DNS.Domains)
