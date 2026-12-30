@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -80,8 +81,8 @@ func mockHub(t *testing.T, hubKey, brokerKey keyPair, wgPort int) *httptest.Serv
 		}
 
 		ts := r.Header.Get("X-Timestamp")
-		auth := r.Header.Get("Authorization")
-		if ts == "" || auth == "" {
+		sig := r.Header.Get("X-Signature")
+		if ts == "" || sig == "" {
 			http.Error(w, "missing auth headers", http.StatusUnauthorized)
 			return
 		}
@@ -92,12 +93,11 @@ func mockHub(t *testing.T, hubKey, brokerKey keyPair, wgPort int) *httptest.Serv
 			return
 		}
 		mac := hmac.New(sha256.New, sharedSecret)
-		mac.Write([]byte(ts))
-		mac.Write([]byte("\n"))
+		mac.Write(fmt.Appendf(nil, "%s\n%s\n%s\n", r.Method, r.URL.Path, ts))
 		mac.Write(body)
-		expectedSig := "HMAC " + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		expectedSig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 
-		if auth != expectedSig {
+		if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
 			http.Error(w, "invalid signature", http.StatusForbidden)
 			return
 		}

@@ -471,24 +471,16 @@ func TestRegisterWithHub(t *testing.T) {
 			assert.Equal(t, "/broker/register", r.URL.Path)
 
 			ts := r.Header.Get("X-Timestamp")
-			auth := r.Header.Get("Authorization")
-			require.NotEmpty(t, ts, "missing X-Timestamp")     //nolint:testifylint // require in handler is intentional
-			require.NotEmpty(t, auth, "missing Authorization") //nolint:testifylint // require in handler is intentional
+			require.NotEmpty(t, ts, "missing X-Timestamp") //nolint:testifylint // require in handler is intentional
+			assert.Empty(t, r.Header.Get("Authorization"), "legacy signature should no longer be sent")
 
 			body, err := io.ReadAll(r.Body)
 			require.NoError(t, err) //nolint:testifylint // require in handler is intentional
 
 			mac := hmac.New(sha256.New, sharedSecret)
-			mac.Write([]byte(ts))
-			mac.Write([]byte("\n"))
+			mac.Write(fmt.Appendf(nil, "%s\n%s\n%s\n", r.Method, r.URL.Path, ts))
 			mac.Write(body)
-			expectedSig := "HMAC " + base64.StdEncoding.EncodeToString(mac.Sum(nil))
-			assert.Equal(t, expectedSig, auth, "HMAC mismatch")
-
-			bound := hmac.New(sha256.New, sharedSecret)
-			bound.Write([]byte(r.Method + "\n" + r.URL.Path + "\n" + ts + "\n"))
-			bound.Write(body)
-			assert.Equal(t, base64.StdEncoding.EncodeToString(bound.Sum(nil)), r.Header.Get("X-Signature"), "bound signature mismatch")
+			assert.Equal(t, base64.StdEncoding.EncodeToString(mac.Sum(nil)), r.Header.Get("X-Signature"), "signature mismatch")
 
 			var req registrationRequest
 			require.NoError(t, json.Unmarshal(body, &req)) //nolint:testifylint // require in handler is intentional
@@ -684,7 +676,7 @@ func TestDeregisterFromHub(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/broker/deregister", r.URL.Path)
 			assert.Equal(t, http.MethodPost, r.Method)
-			assert.Contains(t, r.Header.Get("Authorization"), "HMAC ")
+			assert.NotEmpty(t, r.Header.Get("X-Signature"))
 			assert.NotEmpty(t, r.Header.Get("X-Timestamp"))
 
 			w.Header().Set("Content-Type", "application/json")
@@ -767,7 +759,7 @@ func TestHubHasBroker(t *testing.T) {
 				assert.Equal(t, http.MethodGet, r.Method)
 				assert.Equal(t, "/broker/status", r.URL.Path)
 				assert.NotEmpty(t, r.Header.Get("X-Timestamp"))
-				assert.Contains(t, r.Header.Get("Authorization"), "HMAC ")
+				assert.NotEmpty(t, r.Header.Get("X-Signature"))
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(statusResponse{Connected: connected})
 			}))
