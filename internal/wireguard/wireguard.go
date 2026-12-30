@@ -398,8 +398,6 @@ func callHub(ctx context.Context, cfg *config.Config, method, path string, body 
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Timestamp", timestamp)
-	// Legacy signature (timestamp + body) that current hubs verify.
-	req.Header.Set("Authorization", "HMAC "+hmacSign(shared, fmt.Sprintf("%s\n", timestamp), body))
 	// Sign with method and path so the request can't be replayed on another endpoint.
 	req.Header.Set("X-Signature", hmacSign(shared, fmt.Sprintf("%s\n%s\n%s\n", method, req.URL.Path, timestamp), body))
 
